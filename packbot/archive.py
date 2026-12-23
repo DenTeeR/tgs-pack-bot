@@ -6,6 +6,7 @@ Only rules that can be checked with certainty are enforced here. Everything else
 """
 
 import gzip
+import hashlib
 import io
 import json
 import lzma
@@ -13,6 +14,7 @@ import re
 import zipfile
 import zlib
 from dataclasses import dataclass, field
+from functools import cached_property
 
 import emoji
 
@@ -35,6 +37,10 @@ class TgsFile:
     name: str
     data: bytes
     emoji: tuple[str, ...] = ()
+
+    @cached_property
+    def digest(self) -> str:
+        return hashlib.sha256(self.data).hexdigest()[:32]
 
 
 @dataclass(frozen=True)

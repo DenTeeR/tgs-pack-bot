@@ -1,6 +1,7 @@
 import asyncio
 import io
 import logging
+import re
 import time
 
 from aiogram import Bot, Dispatcher, F, Router
@@ -9,7 +10,7 @@ from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.client.telegram import TelegramAPIServer
 from aiogram.enums import ChatType
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramRetryAfter
-from aiogram.filters import CommandStart
+from aiogram.filters import Command, CommandStart
 from aiogram.types import (
     BotCommand,
     BufferedInputFile,
@@ -29,19 +30,30 @@ from .builder import (
     Job,
     NeedsEdit,
     Paused,
+    PickError,
+    Target,
     base_problem,
+    find_pack,
     name_taken,
     suggest_base,
 )
 from .config import Config
 from .digits import fa
+from .store import Store
 
 log = logging.getLogger(__name__)
 
 MAX_ZIP_BYTES = 20 * 1024 * 1024  # the most a bot can download from Telegram
 PROGRESS_EVERY = 3  # seconds between progress edits, to stay clear of flood limits
 KEEP_JOBS = 10
+PACKS_PER_PAGE = 8
+PACK_LINK = re.compile(r"(?:t|telegram)\.me/(?:addstickers|addemoji)/([A-Za-z0-9_]+)", re.IGNORECASE)
 ACTIVE = ("queued", "building")
+
+
+def _number(action: str) -> int:
+    """The number at the end of a button's action, like "page-2"."""
+    return int(action.rpartition("-")[2]) if "-" in action else 0
 
 
 class App:
@@ -55,9 +67,11 @@ class App:
             ),
         )
         self.owner_id = config.owner_id
+        self.store = Store(config.data_dir)
         self.username = ""
         self.jobs: dict[str, Job] = {}
         self.waiting: tuple[str, str] | None = None  # (job id, field) the next text message fills
+        self.next_target: str | None = None  # pack chosen in /packs for the next zip
         self.input = asyncio.Lock()  # texts and taps are handled in the order they arrive
         self.turn = asyncio.Lock()  # one pack is built at a time
         self.tasks: dict[str, asyncio.Task] = {}
@@ -67,10 +81,12 @@ class App:
         router.message.register(self.on_stranger, F.from_user.id != self.owner_id)
         router.callback_query.register(self.on_strange_tap, F.from_user.id != self.owner_id)
         router.message.register(self.on_start, CommandStart())
+        router.message.register(self.on_packs, Command("packs"))
         router.message.register(self.on_document, F.document)
         router.message.register(self.on_text, F.text)
         router.message.register(self.on_other)
         router.callback_query.register(self.on_tap, ui.Tap.filter())
+        router.callback_query.register(self.on_shelf_tap, ui.Shelf.filter())
         router.callback_query.register(self.on_stale_tap)
         self.dispatcher = Dispatcher()
         self.dispatcher.include_router(router)
@@ -78,7 +94,10 @@ class App:
     async def run(self) -> None:
         me = await self.bot.me()
         self.username = me.username
-        await self.bot.set_my_commands([BotCommand(command="start", description="شروع و راهنما")])
+        await self.bot.set_my_commands([
+            BotCommand(command="start", description="شروع و راهنما"),
+            BotCommand(command="packs", description="پک‌های من و اضافه کردن بهشون"),
+        ])
         log.info("running as @%s, owner: %s", me.username, self.owner_id or "not set yet")
         await self.dispatcher.start_polling(self.bot, allowed_updates=["message", "callback_query"])
 
@@ -94,7 +113,13 @@ class App:
 
     async def on_start(self, message: Message) -> None:
         self.waiting = None
+        self.next_target = None
         await message.answer(ui.START)
+
+    async def on_packs(self, message: Message) -> None:
+        self.waiting = None
+        text, markup = ui.shelf(*self._page(0))
+        await message.answer(text, reply_markup=markup)
 
     async def on_other(self, message: Message) -> None:
         await message.answer(ui.SEND_ZIP)
@@ -140,7 +165,14 @@ class App:
             message_id=reply.message_id,
         )
         self._remember(job)
-        await self._show(job, *ui.card(job))
+        error = None
+        if self.next_target:
+            chosen, self.next_target = self.next_target, None
+            try:
+                job.aim(await self._find(chosen))
+            except PickError as problem:
+                error = str(problem)
+        await self._show(job, *ui.card(job, error))
 
     async def on_text(self, message: Message) -> None:
         async with self.input:
@@ -150,11 +182,25 @@ class App:
         job = self.jobs.get(self.waiting[0]) if self.waiting else None
         if job is None or job.status != "editing":
             self.waiting = None
-            await message.answer(ui.SEND_ZIP)
+            if link := PACK_LINK.search(message.text):
+                await self._take_link(message, link[1])
+            else:
+                await message.answer(ui.SEND_ZIP)
             return
         field = self.waiting[1]
         text = " ".join(message.text.split())
         await self._delete(message)
+
+        if field == "pack":
+            link = PACK_LINK.search(text)
+            try:
+                job.aim(await self._find(link[1] if link else text))
+            except PickError as problem:
+                await self._show(job, *ui.choose(job, *self._page(0), str(problem)))
+                return
+            self.waiting = None
+            await self._show(job, *ui.card(job))
+            return
 
         error = None
         if field == "title":
@@ -220,11 +266,11 @@ class App:
             self.waiting = None
         if action == "cancel":
             del self.jobs[job.id]
-            await self._show(job, *(ui.done(job) if job.packs else (ui.CANCELLED, None)))
+            await self._show(job, *(ui.done(job) if job.added else (ui.CANCELLED, None)))
         elif job.status != "editing":
             return
         elif action in (REGULAR, CUSTOM_EMOJI):
-            if job.kind != action:
+            if job.kind != action and not job.target:
                 job.kind = action
                 await self._show(job, *ui.card(job))
         elif action in ("title", "base", "emoji"):
@@ -232,6 +278,63 @@ class App:
             await self._show(job, *ui.ask(job, action))
         elif action == "card":
             await self._show(job, *ui.card(job))
+        elif action == "fresh":
+            job.aim(None)
+            await self._show(job, *ui.card(job))
+        elif action == "packs" or action.startswith("page-"):
+            self.waiting = (job.id, "pack")
+            await self._show(job, *ui.choose(job, *self._page(_number(action))))
+        elif action.startswith("to-"):
+            try:
+                job.aim(await self._find(self.store.name_of(_number(action))))
+            except PickError as problem:
+                self.waiting = (job.id, "pack")
+                await self._show(job, *ui.choose(job, *self._page(0), str(problem)))
+            else:
+                await self._show(job, *ui.card(job))
+
+    # --- picking an existing pack -----------------------------------------------------------
+
+    async def on_shelf_tap(self, query: CallbackQuery, callback_data: ui.Shelf) -> None:
+        async with self.input:
+            await query.answer()
+            action = callback_data.do
+            if action.startswith("to-"):
+                try:
+                    target = await self._find(self.store.name_of(_number(action)))
+                except PickError as problem:
+                    text, markup = ui.shelf(*self._page(0), str(problem))
+                else:
+                    self.next_target = target.name
+                    text, markup = ui.aimed(target)
+            else:
+                self.next_target = None
+                text, markup = (ui.NOT_AIMED, None) if action == "off" else ui.shelf(*self._page(_number(action)))
+            try:
+                await query.message.edit_text(text, reply_markup=markup)
+            except TelegramBadRequest as error:
+                if "not modified" not in error.message:
+                    raise
+
+    async def _take_link(self, message: Message, name: str) -> None:
+        try:
+            target = await self._find(name)
+        except PickError as problem:
+            text, markup = ui.shelf(*self._page(0), str(problem))
+        else:
+            self.next_target = target.name
+            text, markup = ui.aimed(target)
+        await message.answer(text, reply_markup=markup)
+
+    async def _find(self, name: str | None) -> Target:
+        if name is None:
+            raise PickError("این پک دیگه توی لیست نیست.")
+        return await find_pack(self.bot, self.store, name, self.username)
+
+    def _page(self, page: int) -> tuple[list, int, int]:
+        pages = max(1, -(-self.store.count() // PACKS_PER_PAGE))
+        page = min(page, pages - 1)
+        return self.store.recent(PACKS_PER_PAGE, page * PACKS_PER_PAGE), page, pages
 
     # --- building ---------------------------------------------------------------------------
 
@@ -263,7 +366,7 @@ class App:
                 await self._show(job, *ui.building(job), must=False)
             async with self.turn:
                 job.status = "building"
-                await Builder(self.bot, job, self.owner_id, progress).run()
+                await Builder(self.bot, self.store, job, self.owner_id, progress).run()
         except NeedsEdit as problem:
             job.status = "editing"
             await self._show(job, *ui.card(job, str(problem)))
@@ -280,7 +383,7 @@ class App:
 
     async def _halt(self, job: Job, reason: str) -> None:
         """Offer to continue, or go back to the settings card if nothing exists on Telegram yet."""
-        if job.packs or job.unsure:
+        if job.added or job.unsure:
             job.status = "paused"
             await self._show(job, *ui.paused(job, reason))
         else:

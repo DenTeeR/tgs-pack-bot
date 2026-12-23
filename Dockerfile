@@ -4,6 +4,6 @@ WORKDIR /app
 COPY pyproject.toml uv.lock ./
 RUN uv sync --frozen --no-dev --no-cache
 COPY packbot packbot
-RUN useradd --system bot
+RUN useradd --system bot && install -d -o bot data
 USER bot
 CMD [".venv/bin/python", "-m", "packbot"]

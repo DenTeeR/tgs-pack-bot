@@ -1,6 +1,7 @@
 import os
 import sys
 from dataclasses import dataclass
+from pathlib import Path
 
 
 @dataclass(frozen=True)
@@ -8,6 +9,7 @@ class Config:
     token: str
     owner_id: int | None
     api_url: str | None
+    data_dir: Path
 
 
 def load() -> Config:
@@ -21,4 +23,5 @@ def load() -> Config:
         token=token,
         owner_id=int(owner) if owner else None,
         api_url=os.environ.get("BOT_API_URL", "").strip() or None,
+        data_dir=Path(os.environ.get("DATA_DIR", "").strip() or "data"),
     )

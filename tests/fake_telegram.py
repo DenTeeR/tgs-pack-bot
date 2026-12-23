@@ -47,7 +47,8 @@ class FakeTelegram:
         app = web.Application(client_max_size=100 * 1024 * 1024)
         app.router.add_route("*", "/bot{token}/{method}", self._handle)
         app.router.add_get("/file/bot{token}/{path}", self._file)
-        self.runner = web.AppRunner(app, shutdown_timeout=0.1)
+        # Drop a request when its bot goes away, or a stopped bot would swallow the next update.
+        self.runner = web.AppRunner(app, shutdown_timeout=0.1, handler_cancellation=True)
         await self.runner.setup()
         site = web.TCPSite(self.runner, "127.0.0.1", 0)
         await site.start()

@@ -10,19 +10,37 @@ from packbot.config import Config
 from .fake_telegram import OWNER, FakeTelegram, tgs, zipped
 
 
+class Running:
+    """The real bot, polling the fake server."""
+
+    def __init__(self, server, data_dir, owner=OWNER):
+        self.app = App(Config("1:T", owner, server.url, data_dir))
+        self.task = asyncio.create_task(self.app.run())
+
+    async def stop(self):
+        for build in list(self.app.tasks.values()):
+            build.cancel()
+        await self.app.dispatcher.stop_polling()
+        await self.task
+        await self.app.bot.session.close()
+        self.app.store.db.close()
+
+
 @pytest_asyncio.fixture
-async def tg(monkeypatch):
+async def tg(monkeypatch, tmp_path):
     monkeypatch.setattr(app_module, "PROGRESS_EVERY", 0)
     monkeypatch.setattr(builder_module, "NETWORK_TRIES", 3)
     server = FakeTelegram()
     await server.start()
-    app = App(Config("1:T", OWNER, server.url))
-    task = asyncio.create_task(app.run())
-    server.app = app
+    server.bot = Running(server, tmp_path)
+
+    async def restart():
+        await server.bot.stop()
+        server.bot = Running(server, tmp_path)
+
+    server.restart = restart
     yield server
-    await app.dispatcher.stop_polling()
-    await task
-    await app.bot.session.close()
+    await server.bot.stop()
     await server.stop()
 
 
@@ -253,14 +271,11 @@ async def test_strangers_are_kept_out(tg):
     assert "شخصیه" in tg.alerts()[-1] and not tg.sets and tg.count("getFile") == 1
 
 
-async def test_first_run_without_owner_shows_the_id():
+async def test_first_run_without_owner_shows_the_id(tmp_path):
     server = FakeTelegram()
     await server.start()
-    app = App(Config("1:T", None, server.url))
-    task = asyncio.create_task(app.run())
+    bot = Running(server, tmp_path, owner=None)
     server.say("/start", user=4242)
     await server.until("<code>4242</code>")
-    await app.dispatcher.stop_polling()
-    await task
-    await app.bot.session.close()
+    await bot.stop()
     await server.stop()

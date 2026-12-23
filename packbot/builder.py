@@ -19,6 +19,7 @@ from aiogram.types import BufferedInputFile, InputSticker
 
 from .archive import Rejected, TgsFile
 from .digits import fa
+from .store import Store
 
 log = logging.getLogger(__name__)
 
@@ -41,11 +42,27 @@ class NeedsEdit(Exception):
     """Telegram refused the pack's own details, before anything was created."""
 
 
+class PickError(Exception):
+    """This existing pack cannot be used. The message is shown to the user."""
+
+
+@dataclass(frozen=True)
+class Target:
+    """A pack that already exists on Telegram."""
+
+    name: str
+    title: str
+    kind: str
+    count: int
+    digests: frozenset[str] = frozenset()  # files known to be in it
+
+
 @dataclass
 class Pack:
     name: str
     title: str
     count: int
+    new: int = 0  # how many of them this job added
     full: bool = False
 
 
@@ -72,8 +89,34 @@ class Job:
     streak: list[TgsFile] = field(default_factory=list)
     trust_rejections: bool = False
     total: int = 0
+    target: Target | None = None
+    present: list[TgsFile] = field(default_factory=list)  # already in the target pack
+    first_number: int = 1
 
     def __post_init__(self) -> None:
+        self.total = len(self.pending)
+        self.order = {file.digest: index for index, file in enumerate(self.pending)}
+        self.fresh = (self.title, self.base, self.kind)
+
+    def aim(self, target: Target | None) -> None:
+        """Send the files to an existing pack, or to a new one when target is None."""
+        files = sorted(self.pending + self.present, key=lambda file: self.order[file.digest])
+        known = target.digests if target else frozenset()
+        if target and all(file.digest in known for file in files):
+            raise PickError(f"همه‌ی این فایل‌ها از قبل توی «{target.title}» هستن.")
+        if self.target is None:
+            self.fresh = (self.title, self.base, self.kind)
+        if target:
+            self.title, self.base, self.first_number = split_number(target, self.bot_username)
+            self.kind = target.kind
+            self.packs = [Pack(target.name, target.title, target.count)]
+        else:
+            self.title, self.base, self.kind = self.fresh
+            self.first_number = 1
+            self.packs = []
+        self.target = target
+        self.present = [file for file in files if file.digest in known]
+        self.pending = [file for file in files if file.digest not in known]
         self.total = len(self.pending)
 
     @property
@@ -82,7 +125,11 @@ class Job:
 
     @property
     def added(self) -> int:
-        return sum(pack.count for pack in self.packs)
+        return sum(pack.new for pack in self.packs)
+
+    @property
+    def next_number(self) -> int:
+        return self.first_number + len(self.packs)
 
     def pack_name(self, number: int) -> str:
         suffix = "" if number == 1 else f"_{number}{self.spare}"
@@ -95,6 +142,16 @@ class Job:
 
 def max_base(bot_username: str) -> int:
     return MAX_NAME - len(f"_by_{bot_username}") - NUMBER_ROOM
+
+
+def split_number(target: Target, bot_username: str) -> tuple[str, str, int]:
+    """Split "Cats (2)" into its title, base id and number, so a further pack becomes "Cats (3)"."""
+    title, number = target.title, 1
+    base = target.name[: -len(f"_by_{bot_username}")]
+    if match := re.search(r" \((\d{1,2})\)$", title):
+        title, number = title[: match.start()], int(match[1])
+        base = re.sub(rf"_{number}([0-9a-f]{{2}})?$", "", base)
+    return title, base[: max_base(bot_username)].rstrip("_"), number
 
 
 def suggest_base(source: str, bot_username: str) -> str:
@@ -128,9 +185,39 @@ async def name_taken(bot: Bot, name: str) -> bool:
     return True
 
 
+async def find_pack(bot: Bot, store: Store, name: str, bot_username: str) -> Target:
+    """Look up a pack this bot made and bring the saved record up to date."""
+    if not name.lower().endswith(f"_by_{bot_username.lower()}"):
+        raise PickError("این پک رو من نساختم و تلگرام نمی‌ذاره بهش چیزی اضافه کنم.")
+    try:
+        found = await bot.get_sticker_set(name)
+    except TelegramAPIError as error:
+        if "stickerset_invalid" in error.message.lower():
+            store.forget_pack(name)
+            raise PickError("این پک روی تلگرام نیست؛ شاید پاکش کردی.") from error
+        log.warning("could not look up %s: %s", name, error)
+        raise PickError("الان نتونستم پک رو از تلگرام بگیرم. دوباره امتحان کن.") from error
+    if found.sticker_type not in LIMITS:
+        raise PickError("به این نوع پک نمی‌تونم چیزی اضافه کنم.")
+    store.save_pack(found.name, found.title, found.sticker_type)
+    count = len(found.stickers)
+    if count < len(store.digests(found.name)):
+        # Some were deleted in the app and there is no telling which, so the list is useless.
+        store.forget_stickers(found.name)
+    return Target(found.name, found.title, found.sticker_type, count, store.digests(found.name))
+
+
 class Builder:
-    def __init__(self, bot: Bot, job: Job, owner_id: int, progress: Callable[[str | None], Awaitable[None]]):
+    def __init__(
+        self,
+        bot: Bot,
+        store: Store,
+        job: Job,
+        owner_id: int,
+        progress: Callable[[str | None], Awaitable[None]],
+    ):
         self.bot = bot
+        self.store = store
         self.job = job
         self.owner_id = owner_id
         self.progress = progress
@@ -148,7 +235,7 @@ class Builder:
 
     async def _create(self) -> None:
         job = self.job
-        number = len(job.packs) + 1
+        number = job.next_number
         name, title = job.pack_name(number), job.pack_title(number)
         batch = job.pending[: job.batch_size]
         try:
@@ -170,7 +257,7 @@ class Builder:
                     # Our own earlier request went through and only its answer was lost.
                     existing = await self._call(lambda: self.bot.get_sticker_set(name))
                     batch = job.pending[: len(existing.stickers)]
-                elif number == 1:
+                elif not job.packs:
                     raise NeedsEdit("این آیدی قبلاً گرفته شده. یه آیدی دیگه بذار.") from error
                 else:
                     job.spare = secrets.token_hex(1)
@@ -178,7 +265,7 @@ class Builder:
             elif "peer_id_invalid" in text or "user not found" in text:
                 raise Paused("تلگرام اکانتت رو نشناخت. یه بار /start بزن و ادامه بده.") from error
             elif "title" in text or "set name" in text or "short_name" in text:
-                if number == 1:
+                if not job.packs:
                     raise NeedsEdit(f"تلگرام اسم یا آیدی پک رو قبول نکرد: {_plain(error)}") from error
                 raise Paused(f"پک شماره‌ی {fa(number)} ساخته نشد: {_plain(error)}") from error
             elif len(batch) > 1:
@@ -189,7 +276,9 @@ class Builder:
             else:
                 self._refused(error)
                 return
-        job.packs.append(Pack(name, title, len(batch)))
+        job.packs.append(Pack(name, title, len(batch), new=len(batch)))
+        self.store.save_pack(name, title, job.kind)
+        self.store.add_stickers(name, [file.digest for file in batch])
         del job.pending[: len(batch)]
         job.streak.clear()
 
@@ -211,6 +300,8 @@ class Builder:
             self._refused(error)
             return
         pack.count += 1
+        pack.new += 1
+        self.store.add_stickers(pack.name, [job.pending[0].digest])
         del job.pending[0]
         job.streak.clear()
 

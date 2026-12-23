@@ -151,9 +151,9 @@ deploy() {
 
 uninstall() {
   local answer
-  answer=$(ask "Remove the bot and its settings from this server? Packs on Telegram stay. [y/N] ")
+  answer=$(ask "Remove the bot, its settings and its pack list from this server? Packs on Telegram stay. [y/N] ")
   [[ "$answer" == [yY] ]] || { say "Nothing was removed."; return; }
-  compose down --rmi local
+  compose down --rmi local --volumes
   rm -rf -- "$DIR"
   rm -f -- "$SHORTCUT"
   good "Removed."
